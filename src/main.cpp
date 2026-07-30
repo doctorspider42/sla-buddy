@@ -10,6 +10,10 @@
 
 #include <GLFW/glfw3.h>
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 #include "core/log.h"
 #include "core/paths.h"
 #include "ui/app.h"
@@ -23,7 +27,7 @@ void glfwErrorCallback(int code, const char* description) {
 
 } // namespace
 
-int main(int, char**) {
+int runApplication() {
     glfwSetErrorCallback(glfwErrorCallback);
     if (!glfwInit()) {
         fprintf(stderr, "SLA Buddy: failed to initialise GLFW - no display?\n");
@@ -119,3 +123,9 @@ int main(int, char**) {
     glfwTerminate();
     return 0;
 }
+
+int main(int, char**) { return runApplication(); }
+
+#if defined(_WIN32)
+int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) { return runApplication(); }
+#endif
