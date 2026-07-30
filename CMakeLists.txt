@@ -134,6 +134,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(sla-buddy PRIVATE Threads::Threads)
 
 if(WIN32)
+  target_compile_definitions(sla-buddy PRIVATE NOMINMAX)
   configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/src/sla-buddy.rc.in
     ${CMAKE_CURRENT_BINARY_DIR}/sla-buddy.rc
