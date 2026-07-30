@@ -40,6 +40,11 @@ ProcessResult runShell(const std::string& commandLine,
 bool startDetached(const std::string& exe, const std::vector<std::string>& args,
                    const std::string& workingDir, std::string& error);
 
+// Same lifetime semantics as startDetached, but without opening a terminal.
+// Used for the tiny updater helper that waits for the current process to exit.
+bool startDetachedHidden(const std::string& exe, const std::vector<std::string>& args,
+                         const std::string& workingDir, std::string& error);
+
 // True if the executable can be found on PATH.
 bool executableExists(const std::string& exe);
 

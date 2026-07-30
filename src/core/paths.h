@@ -9,6 +9,7 @@ std::string configDir();
 std::string configFile();       // <configDir>/config.json
 std::string layoutFile();       // <configDir>/imgui.ini
 std::string tempDir();          // scratch dir used for curl payloads
+std::string executablePath();    // absolute path of the running SLA Buddy binary
 
 bool ensureDir(const std::string& path);
 bool writeFile(const std::string& path, const std::string& contents);

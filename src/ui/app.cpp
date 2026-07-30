@@ -9,6 +9,7 @@
 #include "core/log.h"
 #include "core/paths.h"
 #include "core/strutil.h"
+#include "core/version.h"
 #include "model/nodespec.h"
 #include "ui/theme.h"
 
@@ -85,9 +86,11 @@ void App::init() {
         engine_.start();
         view = View::Watch;
     }
+    if (config_.settings.checkForUpdatesOnStart && curlAvailable()) updater_.checkNow();
 }
 
 void App::shutdown() {
+    updater_.shutdown();
     engine_.stop();
     if (dirty) {
         std::string error;
@@ -330,7 +333,7 @@ void App::drawSidebar() {
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 44.0f);
     ImGui::TextUnformatted("SLA Buddy");
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 44.0f);
-    ImGui::TextDisabled("automation workspace");
+    ImGui::TextDisabled("v%s", currentVersion());
     ImGui::Dummy(ImVec2(0, 22));
 
     struct Entry { View target; const char* label; const char* tooltip; };
@@ -382,7 +385,11 @@ void App::drawSidebar() {
     ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY() + 16.0f,
                                   ImGui::GetWindowHeight() - footerHeight));
     ImGui::Separator();
-    if (ImGui::Selectable("Settings", view == View::Settings, ImGuiSelectableFlags_None,
+    UpdateSnapshot update = updater_.snapshot();
+    const bool updateReady = update.state == UpdateState::Available ||
+                             update.state == UpdateState::ReadyToInstall;
+    std::string settingsLabel = updateReady ? "Settings  -  update ready" : "Settings";
+    if (ImGui::Selectable(settingsLabel.c_str(), view == View::Settings, ImGuiSelectableFlags_None,
                           ImVec2(0, 38.0f)))
         view = View::Settings;
     if (ImGui::Selectable("More actions", false, ImGuiSelectableFlags_None, ImVec2(0, 38.0f)))
@@ -606,6 +613,60 @@ void App::drawSettingsView() {
     }
 
     ImGui::Dummy(ImVec2(0, 20));
+    sectionHeader("UPDATES");
+    UpdateSnapshot update = updater_.snapshot();
+    ImGui::Text("Installed version: %s", update.currentVersion.c_str());
+    ImGui::SameLine();
+    ImVec4 updateColor = colorMuted();
+    if (update.state == UpdateState::Available || update.state == UpdateState::ReadyToInstall)
+        updateColor = colorAccent();
+    else if (update.state == UpdateState::UpToDate)
+        updateColor = colorSuccess();
+    else if (update.state == UpdateState::Error)
+        updateColor = colorWarning();
+    badge(updateStateLabel(update.state), updateColor);
+    if (!update.message.empty()) textWrappedMuted(update.message);
+    if (!update.latestVersion.empty() && update.latestVersion != update.currentVersion) {
+        ImGui::TextDisabled("Latest release: v%s", update.latestVersion.c_str());
+    }
+    if (!update.releaseNotes.empty() &&
+        (update.state == UpdateState::Available || update.state == UpdateState::ReadyToInstall)) {
+        std::string notes = replaceAll(update.releaseNotes, "\r", "");
+        notes = replaceAll(notes, "\n", "  ");
+        textWrappedMuted(truncate(notes, 360));
+    }
+
+    const bool checking = update.state == UpdateState::Checking ||
+                          update.state == UpdateState::Downloading ||
+                          update.state == UpdateState::Installing;
+    if (checking) ImGui::BeginDisabled();
+    if (ImGui::Button("Check now")) updater_.checkNow();
+    if (checking) ImGui::EndDisabled();
+    if (update.state == UpdateState::Available) {
+        ImGui::SameLine();
+        if (ImGui::Button("Download update")) updater_.download();
+    }
+    if (update.state == UpdateState::ReadyToInstall) {
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button, colorAccent());
+        ImGui::PushStyleColor(ImGuiCol_Text, colorOnAccent());
+        if (ImGui::Button("Install and restart")) {
+            std::string error;
+            if (updater_.installAndRestart(error)) quit_ = true;
+            else setStatus(error, true);
+        }
+        ImGui::PopStyleColor(2);
+    }
+    if (!update.releaseUrl.empty()) {
+        ImGui::SameLine();
+        if (ImGui::Button("Release notes")) openUrl(update.releaseUrl);
+    }
+    if (ImGui::Checkbox("Check automatically when SLA Buddy opens",
+                        &settings.checkForUpdatesOnStart))
+        markDirty();
+    ImGui::TextDisabled("Updates are downloaded and installed only when you ask.");
+
+    ImGui::Dummy(ImVec2(0, 20));
     sectionHeader("BEHAVIOUR");
     if (ImGui::Checkbox("Start watching when SLA Buddy opens", &settings.autoStartWatch))
         markDirty();
@@ -825,7 +886,8 @@ void App::drawStatusBar() {
         ImGui::TextUnformatted(status.c_str());
         ImGui::PopStyleColor();
     } else {
-        ImGui::TextDisabled("%s", configFile().c_str());
+        ImGui::TextDisabled("Configuration stored locally");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", configFile().c_str());
     }
 
     ImGui::SameLine(ImGui::GetContentRegionMax().x - 320.0f);

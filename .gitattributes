@@ -8,7 +8,9 @@ LICENSE text eol=lf
 *.md text eol=lf
 *.txt text eol=lf
 *.cmake text eol=lf
+*.yml text eol=lf
 CMakeLists.txt text eol=lf
+VERSION text eol=lf
 *.cmd text eol=crlf
 *.png binary
 *.ico binary

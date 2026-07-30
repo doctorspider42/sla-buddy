@@ -100,6 +100,7 @@ struct Settings {
     bool autoStartWatch = false;
     bool confirmDangerousNodes = true;
     bool hideSetupChecklist = false;   // the user waved the first-run steps away
+    bool checkForUpdatesOnStart = true;
 
     // Appearance lives in the main config as well. This keeps a carefully
     // tuned workspace looking the same after an update or on another machine.
