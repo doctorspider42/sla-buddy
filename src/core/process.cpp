@@ -505,6 +505,45 @@ bool startDetached(const std::string& exe, const std::vector<std::string>& args,
 #endif
 }
 
+bool startDetachedHidden(const std::string& exe, const std::vector<std::string>& args,
+                         const std::string& workingDir, std::string& error) {
+    if (trim(exe).empty()) {
+        error = "no command to start";
+        return false;
+    }
+    if (!executableExists(exe)) {
+        error = "'" + exe + "' was not found on PATH";
+        return false;
+    }
+#if defined(_WIN32)
+    std::string resolved = resolveWindowsExecutable(exe);
+    std::string cmd = windowsCommandLine(resolved, args, true);
+    std::vector<char> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back('\0');
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessA(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE,
+                             CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr,
+                             workingDir.empty() ? nullptr : workingDir.c_str(), &si, &pi);
+    if (!ok) {
+        error = "could not start update helper (error " +
+                std::to_string((int)GetLastError()) + ")";
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+#else
+    std::vector<std::string> argv;
+    argv.push_back(exe);
+    for (const auto& arg : args) argv.push_back(arg);
+    if (spawnDetached(argv, workingDir)) return true;
+    error = "could not start '" + exe + "'";
+    return false;
+#endif
+}
+
 bool executableExists(const std::string& exe) {
     if (exe.empty()) return false;
 #if defined(_WIN32)

@@ -1,0 +1,4 @@
+#pragma once
+
+#define SLA_BUDDY_VERSION "@SLA_BUDDY_VERSION@"
+#define SLA_BUDDY_REPOSITORY "doctorspider42/sla-buddy"

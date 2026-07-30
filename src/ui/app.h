@@ -7,6 +7,7 @@
 
 #include "engine/engine.h"
 #include "model/model.h"
+#include "services/update_service.h"
 
 namespace sb {
 
@@ -93,6 +94,7 @@ private:
 
     Config config_;
     Engine engine_;
+    UpdateService updater_;
     bool quit_ = false;
 
     // Snapshots of the whole configuration - it is a few kilobytes, so the

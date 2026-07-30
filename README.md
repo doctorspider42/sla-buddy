@@ -1,5 +1,7 @@
 # SLA Buddy
 
+[![Build and release](https://github.com/doctorspider42/sla-buddy/actions/workflows/release.yml/badge.svg)](https://github.com/doctorspider42/sla-buddy/actions/workflows/release.yml)
+
 <img src="assets/sla-buddy-icon.png" alt="SLA Buddy" width="120">
 
 Desktop app for automating SLA ticket handling. You draw a flow out of nodes,
@@ -9,6 +11,70 @@ run, every decision and every failure.
 
 Written in C++17 with Dear ImGui (docking branch) + GLFW + imnodes. Windows is
 the primary target; macOS and Linux build from the same sources.
+
+## Screenshots
+
+### Overview
+
+![SLA health overview](docs/screenshots/overview.png)
+
+### Workflow designer
+
+![Visual workflow designer](docs/screenshots/workflows.png)
+
+### Themes and updates
+
+![Appearance and update settings](docs/screenshots/settings.png)
+
+## Install a release
+
+Open the [latest release](https://github.com/doctorspider42/sla-buddy/releases/latest)
+and download the archive for your system. Every release also contains the raw
+executable used by the built-in updater and `SHA256SUMS.txt`.
+
+### Windows
+
+1. Download `sla-buddy-windows-x64.zip`.
+2. Extract the archive to a folder you can write to, for example
+   `%LOCALAPPDATA%\Programs\SLA Buddy`.
+3. Run `sla-buddy.exe`.
+
+The release is not code-signed yet, so Windows SmartScreen may ask for
+confirmation on the first launch.
+
+### Linux
+
+Download `sla-buddy-linux-x64.tar.gz`, then:
+
+```bash
+mkdir -p ~/.local/opt/sla-buddy
+tar -xzf sla-buddy-linux-x64.tar.gz -C ~/.local/opt/sla-buddy
+chmod +x ~/.local/opt/sla-buddy/sla-buddy
+~/.local/opt/sla-buddy/sla-buddy
+```
+
+The release is built on Ubuntu 22.04. A desktop OpenGL/X11 or Wayland runtime
+and `curl` must be available.
+
+### macOS
+
+Choose `sla-buddy-macos-arm64.tar.gz` for Apple Silicon or
+`sla-buddy-macos-x64.tar.gz` for an Intel Mac:
+
+```bash
+mkdir -p "$HOME/Applications/SLA Buddy"
+tar -xzf sla-buddy-macos-arm64.tar.gz -C "$HOME/Applications/SLA Buddy"
+chmod +x "$HOME/Applications/SLA Buddy/sla-buddy"
+"$HOME/Applications/SLA Buddy/sla-buddy"
+```
+
+The binary is currently unsigned. If macOS quarantines the downloaded archive,
+approve it in **System Settings > Privacy & Security**, or remove quarantine
+from that extracted folder with:
+
+```bash
+xattr -dr com.apple.quarantine "$HOME/Applications/SLA Buddy"
+```
 
 ## The workspace
 
@@ -58,6 +124,11 @@ banner across the top and go out through the project's alert channel.
 - **Personal themes** - *Settings* includes three presets plus a named custom
   theme with editable accent, background, panel and text colours. Interface
   scale, spacing density and corner rounding are saved with the workspace.
+- **Updates** - the current version is shown next to the app name. By default
+  SLA Buddy checks GitHub Releases at startup, but downloads and installation
+  happen only after explicit clicks. Startup checks can be disabled in
+  *Settings*. Every downloaded executable is verified against GitHub's SHA-256
+  digest before installation.
 
 ## The example scenario
 
@@ -229,7 +300,7 @@ the diff. Worktrees created by SLA Buddy live under the config directory.
 - Flow execution is capped at 200 steps per run, so a cycle in the graph fails
   loudly instead of spinning.
 
-## Build
+## Build from source
 
 Requires CMake 3.20+, a C++17 compiler and git. Dependencies (GLFW, Dear ImGui,
 imnodes, nlohmann/json) are fetched automatically at configure time.
@@ -251,6 +322,7 @@ By hand, or on macOS and Linux:
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
+ctest --test-dir build --output-on-failure -C Release
 ```
 
 The binary is `build/sla-buddy` (`build/sla-buddy.exe` on Windows).
@@ -263,11 +335,27 @@ window; use a Debug build to see the log on stderr.
 e.g. on Debian/Ubuntu:
 
 ```bash
-sudo apt install build-essential cmake git libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl1-mesa-dev
+sudo apt install build-essential cmake git ninja-build libgl1-mesa-dev xorg-dev \
+  libwayland-dev libxkbcommon-dev wayland-protocols extra-cmake-modules
 ```
 
 **macOS** - needs the Xcode command line tools. Cocoa, IOKit and OpenGL come
 from the SDK.
+
+## Releases, versions and changelog
+
+`VERSION` contains the next baseline version. Every push to `main` runs
+[Build and release](.github/workflows/release.yml):
+
+1. choose the baseline version for the first release, or increment the patch
+   number of the newest tag;
+2. build and test Windows x64, Linux x64, macOS arm64 and macOS x64;
+3. package archives and raw updater binaries;
+4. publish `vMAJOR.MINOR.PATCH`, checksums and generated release notes.
+
+To start a new minor or major series, change `VERSION` to a value higher than
+the newest tag, for example `0.2.0` or `1.0.0`. Notable milestones are also
+kept in [CHANGELOG.md](CHANGELOG.md).
 
 ## Configuration file
 

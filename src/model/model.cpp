@@ -209,6 +209,7 @@ std::string Config::toJson() const {
     js["auto_start_watch"] = settings.autoStartWatch;
     js["confirm_dangerous_nodes"] = settings.confirmDangerousNodes;
     js["hide_setup_checklist"] = settings.hideSetupChecklist;
+    js["check_for_updates_on_start"] = settings.checkForUpdatesOnStart;
     js["theme_preset"] = settings.themePreset;
     js["custom_theme_name"] = settings.customThemeName;
     js["theme_accent"] = settings.themeAccent;
@@ -309,6 +310,7 @@ bool Config::fromJson(const std::string& text, std::string& error) {
         fresh.settings.autoStartWatch = js.value("auto_start_watch", false);
         fresh.settings.confirmDangerousNodes = js.value("confirm_dangerous_nodes", true);
         fresh.settings.hideSetupChecklist = js.value("hide_setup_checklist", false);
+        fresh.settings.checkForUpdatesOnStart = js.value("check_for_updates_on_start", true);
         fresh.settings.themePreset = js.value("theme_preset", "midnight");
         fresh.settings.customThemeName = js.value("custom_theme_name", "My theme");
         fresh.settings.themeAccent = js.value("theme_accent", "#7C6CF2");

@@ -3,9 +3,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <limits.h>
 #include <sstream>
 #include <sys/stat.h>
 #include <thread>
+#include <vector>
 
 #include "core/process.h"
 #include "core/strutil.h"
@@ -13,6 +15,10 @@
 #if defined(_WIN32)
 #include <direct.h>
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <sys/types.h>
+#include <unistd.h>
 #else
 #include <sys/types.h>
 #include <unistd.h>
@@ -50,6 +56,25 @@ static char sep() {
 
 std::string configFile() { return configDir() + sep() + "config.json"; }
 std::string layoutFile() { return configDir() + sep() + "imgui.ini"; }
+
+std::string executablePath() {
+#if defined(_WIN32)
+    std::vector<char> buffer(32768);
+    DWORD length = GetModuleFileNameA(nullptr, buffer.data(), (DWORD)buffer.size());
+    return length > 0 && length < buffer.size() ? std::string(buffer.data(), length) : std::string();
+#elif defined(__APPLE__)
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::vector<char> buffer(size + 1);
+    if (_NSGetExecutablePath(buffer.data(), &size) != 0) return {};
+    char resolved[PATH_MAX] = {};
+    return realpath(buffer.data(), resolved) ? std::string(resolved) : std::string(buffer.data());
+#else
+    std::vector<char> buffer(PATH_MAX + 1);
+    ssize_t length = readlink("/proc/self/exe", buffer.data(), PATH_MAX);
+    return length > 0 ? std::string(buffer.data(), (size_t)length) : std::string();
+#endif
+}
 
 std::string tempDir() {
     std::string dir = configDir() + sep() + "tmp";
