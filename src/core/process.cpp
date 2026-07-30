@@ -523,8 +523,11 @@ bool startDetachedHidden(const std::string& exe, const std::vector<std::string>&
     STARTUPINFOA si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
+    // CREATE_NO_WINDOW keeps the helper invisible while still allowing it to
+    // outlive the parent. Combining it with DETACHED_PROCESS can make Windows
+    // PowerShell exit before it evaluates the updater script.
     BOOL ok = CreateProcessA(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE,
-                             CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr,
+                             CREATE_NO_WINDOW, nullptr,
                              workingDir.empty() ? nullptr : workingDir.c_str(), &si, &pi);
     if (!ok) {
         error = "could not start update helper (error " +
