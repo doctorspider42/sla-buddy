@@ -1,0 +1,3 @@
+// GLFW looks up this resource name when it creates the Win32 window class.
+// The same multi-resolution icon is also embedded in sla-buddy.exe.
+GLFW_ICON ICON "@CMAKE_CURRENT_SOURCE_DIR@/assets/sla-buddy-icon.ico"

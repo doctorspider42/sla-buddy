@@ -1,0 +1,24 @@
+build/
+build-*/
+cmake-build-*/
+.vs/
+.vscode/
+.idea/
+*.user
+
+# Local credentials and developer-specific configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+secrets.json
+
+# Runtime state belongs to the user's profile, never to source control
+config.json
+config.json.*.bak
+runs.jsonl
+imgui.ini
