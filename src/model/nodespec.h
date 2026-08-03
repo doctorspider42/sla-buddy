@@ -41,8 +41,11 @@ struct NodeSpec {
     NodeCategory category = NodeCategory::Action;
     int inputs = 1;
     std::vector<std::string> outputs = {"next"};
-    bool dynamicOutputs = false;    // outputs come from FlowNode::choices
+    bool dynamicOutputs = false;                  // outputs come from FlowNode::choices
+    std::vector<std::string> tailOutputs;         // fixed pins after the dynamic ones ("else")
+    std::vector<std::string> defaultChoices;      // what a new node starts with
     bool canFail = false;           // appends an "on error" output
+    bool canRetry = false;          // failures may be retried before giving up
     bool dangerous = false;         // writes to the outside world / runs commands
     std::vector<ParamSpec> params;
 };

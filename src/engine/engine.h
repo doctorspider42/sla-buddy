@@ -4,12 +4,14 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "core/loopback.h"
 #include "model/model.h"
 
 namespace sb {
@@ -158,15 +160,56 @@ public:
     bool stopping() const { return stopRequested_; }
     bool dryRun() const;
 
+    // "Have I handled this before?" - the memory behind the dedupe node, the
+    // handled mail uids, the rows a SQL trigger has already worked through and the
+    // items an HTTP trigger has seen. True means the key is new and was just
+    // remembered; false leaves the time it was first seen in `firstSeenOut`.
+    // `windowSeconds` of 0 remembers for as long as the app runs. Nothing is
+    // written to disk: a restart deliberately starts with a clean memory rather
+    // than with a stale one.
+    bool rememberKey(const std::string& scope, const std::string& key, double windowSeconds,
+                     int maxKeys, std::string& firstSeenOut);
+    std::set<std::string> rememberedKeys(const std::string& scope) const;
+
 private:
     struct Job {
         std::function<void()> work;
+    };
+
+    // Keys a trigger or a dedupe node has already handled, oldest first so the
+    // cap throws away the oldest rather than whichever sorts lowest.
+    struct SeenKeys {
+        std::map<std::string, std::pair<double, std::string>> entries;   // key -> (mono, local time)
+        std::deque<std::string> order;
+    };
+
+    // A webhook trigger's open port. It stays open while its project is watched,
+    // so calls that arrive between two checks wait in the socket's backlog
+    // instead of being refused.
+    struct WebhookListener {
+        std::shared_ptr<LoopbackServer> server;
+        int port = 0;
     };
 
     void schedulerLoop();
     void workerLoop();
     void enqueue(std::function<void()> work);
     void pollTrigger(const std::string& triggerKey);
+    // Seconds until this trigger should be checked again. A clock-based schedule
+    // answers with the time until its next slot; everything else with its
+    // interval.
+    double nextDelayFor(const FlowNode& node, const TriggerState& state) const;
+    std::shared_ptr<LoopbackServer> webhookListener(const std::string& triggerKey, int port,
+                                                    std::string& error);
+    void closeWebhooks(const std::function<bool(const std::string&)>& keep);
+    // What one poll of each of the newer trigger kinds does. Split out because
+    // pollTrigger was already the longest function in the engine.
+    void pollWebhook(const Project& project, const Flow& flow, const FlowNode& node,
+                     const std::string& key, std::string& result, bool& ok, int& fired);
+    void pollHttp(const Project& project, const Flow& flow, const FlowNode& node,
+                  const std::string& key, std::string& result, bool& ok, int& fired);
+    void pollFolder(const Project& project, const Flow& flow, const FlowNode& node,
+                    const std::string& key, std::string& result, bool& ok, int& fired);
     void executeFlow(const Project& project, const Flow& flow, int startNodeId,
                      const std::string& triggerLabel, std::map<std::string, std::string> vars);
     void rebuildTriggers();
@@ -185,8 +228,9 @@ private:
     std::map<std::string, TriggerState> triggers_;
     std::map<std::string, double> nextDue_;              // trigger key -> steady clock deadline
     std::map<std::string, double> lastCheckMono_;        // trigger key -> last finished check
-    std::map<std::string, std::set<std::string>> seenUids_;
+    std::map<std::string, SeenKeys> seen_;                // scope -> keys already handled
     std::map<std::string, std::string> lastSlackTs_;      // trigger key -> newest message seen
+    std::map<std::string, std::string> lastHttpBody_;     // trigger key -> answer seen last time
     std::map<std::string, std::string> lastAlertText_;    // dedupe key -> message
     std::map<std::string, double> lastAlertAt_;
     std::set<std::string> watchedProjectIds_;
@@ -204,6 +248,11 @@ private:
     // the UI must not wait on a disk write to draw a frame.
     mutable std::mutex runsFileMutex_;
     int runsFileLines_ = 0;
+
+    // Open webhook ports. Its own mutex: accepting a call must not hold up the
+    // interface, which reads state under stateMutex_ on every frame.
+    mutable std::mutex webhookMutex_;
+    std::map<std::string, WebhookListener> webhooks_;
 
     std::thread scheduler_;
     std::vector<std::thread> workers_;

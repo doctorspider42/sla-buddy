@@ -478,8 +478,33 @@ bool EmailService::markSeen(const Connection& conn, const std::string& folder, c
     return true;
 }
 
+std::vector<std::string> EmailService::parseAddressList(const std::string& text) {
+    std::vector<std::string> out;
+    std::string current;
+    auto flush = [&] {
+        std::string address = trim(current);
+        current.clear();
+        if (!address.empty()) out.push_back(address);
+    };
+    for (char c : text) {
+        if (c == ',' || c == ';' || c == '\n' || c == '\r') flush();
+        else current.push_back(c);
+    }
+    flush();
+    return out;
+}
+
 bool EmailService::send(const Connection& conn, const std::string& to, const std::string& subject,
                        const std::string& body, const std::string& inReplyTo, std::string& error) {
+    Outgoing message;
+    message.to = to;
+    message.subject = subject;
+    message.body = body;
+    message.inReplyTo = inReplyTo;
+    return send(conn, message, error);
+}
+
+bool EmailService::send(const Connection& conn, const Outgoing& message, std::string& error) {
     if (!curlAvailable()) {
         error = "curl was not found on PATH - it is required for sending mail";
         return false;
@@ -489,11 +514,16 @@ bool EmailService::send(const Connection& conn, const std::string& to, const std
         error = "the mailbox connection has no SMTP host configured";
         return false;
     }
-    std::string recipient = trim(to);
-    if (recipient.empty()) {
+    std::vector<std::string> toList = parseAddressList(message.to);
+    std::vector<std::string> ccList = parseAddressList(message.cc);
+    std::vector<std::string> bccList = parseAddressList(message.bcc);
+    if (toList.empty() && ccList.empty() && bccList.empty()) {
         error = "no recipient address";
         return false;
     }
+    const std::string& subject = message.subject;
+    const std::string& body = message.body;
+    const std::string& inReplyTo = message.inReplyTo;
 
     std::string user = resolveSecret(conn.param("smtp_user"));
     if (user.empty()) user = resolveSecret(conn.param("imap_user"));
@@ -507,14 +537,17 @@ bool EmailService::send(const Connection& conn, const std::string& to, const std
 
     std::ostringstream mail;
     mail << "From: " << encodeHeaderValue(fromName) << " <" << from << ">\r\n";
-    mail << "To: " << recipient << "\r\n";
+    if (!toList.empty()) mail << "To: " << join(toList, ", ") << "\r\n";
+    if (!ccList.empty()) mail << "Cc: " << join(ccList, ", ") << "\r\n";
+    // Bcc deliberately has no header: it is passed to the server as a recipient
+    // and nobody on the message ever sees it.
     mail << "Subject: " << encodeHeaderValue(subject) << "\r\n";
     if (!inReplyTo.empty()) {
         mail << "In-Reply-To: " << inReplyTo << "\r\n";
         mail << "References: " << inReplyTo << "\r\n";
     }
     mail << "MIME-Version: 1.0\r\n";
-    mail << "Content-Type: text/plain; charset=UTF-8\r\n";
+    mail << "Content-Type: " << (message.html ? "text/html" : "text/plain") << "; charset=UTF-8\r\n";
     mail << "Content-Transfer-Encoding: base64\r\n";
     mail << "X-Mailer: SLA Buddy\r\n\r\n";
     std::string encoded = base64Encode(body);
@@ -530,8 +563,20 @@ bool EmailService::send(const Connection& conn, const std::string& to, const std
     std::string scheme = (security == "ssl" || port == 465) ? "smtps" : "smtp";
     std::vector<std::string> args = {
         "-sS", "--url", scheme + "://" + host + ":" + std::to_string(port),
-        "--mail-from", from, "--mail-rcpt", recipient, "--upload-file", path,
+        "--mail-from", from, "--upload-file", path,
     };
+    for (const auto& list : {toList, ccList, bccList})
+        for (const auto& address : list) {
+            // The envelope wants the bare address, even where the header carries
+            // a display name: "Ada <ada@example.com>" -> "ada@example.com".
+            std::string bare = address;
+            size_t open = bare.find('<'), close = bare.find('>');
+            if (open != std::string::npos && close != std::string::npos && close > open)
+                bare = trim(bare.substr(open + 1, close - open - 1));
+            if (bare.empty()) continue;
+            args.push_back("--mail-rcpt");
+            args.push_back(bare);
+        }
     if (security == "starttls" && scheme == "smtp") args.push_back("--ssl-reqd");
     if (!user.empty()) {
         args.push_back("--user");

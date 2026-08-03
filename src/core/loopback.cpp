@@ -33,7 +33,9 @@ namespace sb {
 namespace {
 
 constexpr const char* kSrc = "loopback";
-constexpr size_t kMaxRequestBytes = 16 * 1024;
+// Generous enough for a ticket system's webhook payload, small enough that a
+// broken client cannot make the app eat memory.
+constexpr size_t kMaxRequestBytes = 512 * 1024;
 
 #if defined(_WIN32)
 // Winsock has to be started once per process. GLFW does it too, but relying on
@@ -77,10 +79,11 @@ void sendAll(socket_t sock, const std::string& data) {
     }
 }
 
-// "GET /slack/callback?code=1&state=2 HTTP/1.1" -> path and decoded query.
+// "GET /slack/callback?code=1&state=2 HTTP/1.1" -> method, path, decoded query.
 bool parseRequestLine(const std::string& line, LoopbackRequest& out) {
     size_t start = line.find(' ');
     if (start == std::string::npos) return false;
+    out.method = line.substr(0, start);
     size_t end = line.find(' ', start + 1);
     std::string target = line.substr(start + 1, end == std::string::npos ? std::string::npos
                                                                          : end - start - 1);
@@ -100,7 +103,39 @@ bool parseRequestLine(const std::string& line, LoopbackRequest& out) {
     return true;
 }
 
+std::string statusLine(int status) {
+    switch (status) {
+        case 200: return "200 OK";
+        case 202: return "202 Accepted";
+        case 204: return "204 No Content";
+        case 400: return "400 Bad Request";
+        case 401: return "401 Unauthorized";
+        case 404: return "404 Not Found";
+        case 413: return "413 Payload Too Large";
+        default:  return std::to_string(status) + " Status";
+    }
+}
+
+// "Content-Type: application/json" -> headers["content-type"].
+void parseHeaders(const std::string& block, LoopbackRequest& out) {
+    size_t pos = 0;
+    while (pos < block.size()) {
+        size_t end = block.find("\r\n", pos);
+        if (end == std::string::npos) end = block.size();
+        std::string line = block.substr(pos, end - pos);
+        pos = end + 2;
+        size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        out.headers[toLower(trim(line.substr(0, colon)))] = trim(line.substr(colon + 1));
+    }
+}
+
 } // namespace
+
+std::string LoopbackRequest::header(const std::string& lowerCaseName) const {
+    auto it = headers.find(lowerCaseName);
+    return it == headers.end() ? std::string() : it->second;
+}
 
 LoopbackServer::~LoopbackServer() { close(); }
 
@@ -127,7 +162,9 @@ bool LoopbackServer::listenOn(int port, std::string& error) {
         SB_CLOSE_SOCKET(sock);
         return false;
     }
-    if (::listen(sock, 4) != 0) {
+    // A webhook receiver is polled rather than blocked on accept(), so the
+    // backlog is what holds the calls that arrive between two checks.
+    if (::listen(sock, 32) != 0) {
         error = "could not listen on port " + std::to_string(port) + ": " + socketError();
         SB_CLOSE_SOCKET(sock);
         return false;
@@ -144,6 +181,16 @@ bool LoopbackServer::listenOn(int port, std::string& error) {
 
 bool LoopbackServer::waitForRequest(int timeoutMs, LoopbackRequest& out,
                                     const std::string& replyHtml) {
+    return waitForRequest(timeoutMs, out, [&replyHtml](const LoopbackRequest&) {
+        LoopbackReply reply;
+        reply.body = replyHtml;
+        return reply;
+    });
+}
+
+bool LoopbackServer::waitForRequest(
+    int timeoutMs, LoopbackRequest& out,
+    const std::function<LoopbackReply(const LoopbackRequest&)>& respond) {
     if (socket_ == -1) return false;
     socket_t server = handleOf(socket_);
 
@@ -164,11 +211,11 @@ bool LoopbackServer::waitForRequest(int timeoutMs, LoopbackRequest& out,
     }
     if (client == SB_INVALID_SOCKET) return false;
 
-    // The redirect is a GET, so the headers are the whole request.
+    // First the head, which is the whole request for a GET.
     std::string request;
     while (request.find("\r\n\r\n") == std::string::npos && request.size() < kMaxRequestBytes) {
         if (waitReadable(client, 5000) != 1) break;
-        char buffer[2048];
+        char buffer[4096];
         int got = ::recv(client, buffer, (int)sizeof(buffer), 0);
         if (got <= 0) break;
         request.append(buffer, (size_t)got);
@@ -176,12 +223,41 @@ bool LoopbackServer::waitForRequest(int timeoutMs, LoopbackRequest& out,
 
     LoopbackRequest parsed;
     bool ok = parseRequestLine(request.substr(0, request.find("\r\n")), parsed);
+    size_t headEnd = request.find("\r\n\r\n");
+    if (ok && headEnd != std::string::npos) {
+        size_t firstLine = request.find("\r\n");
+        parseHeaders(request.substr(firstLine + 2, headEnd - firstLine), parsed);
+        parsed.body = request.substr(headEnd + 4);
 
-    std::string body = ok ? replyHtml : "<h1>Bad request</h1>";
-    std::string response = std::string(ok ? "HTTP/1.1 200 OK\r\n" : "HTTP/1.1 400 Bad Request\r\n") +
-                           "Content-Type: text/html; charset=utf-8\r\n" +
-                           "Content-Length: " + std::to_string(body.size()) + "\r\n" +
-                           "Cache-Control: no-store\r\n" + "Connection: close\r\n\r\n" + body;
+        // A POST body may still be on its way: keep reading until Content-Length
+        // is satisfied. Without a length (chunked, or a client that leaves it
+        // out) whatever arrived with the head is what we work with.
+        size_t expected = 0;
+        std::string lengthHeader = parsed.header("content-length");
+        if (!lengthHeader.empty()) {
+            long long value = std::atoll(lengthHeader.c_str());
+            if (value > 0) expected = std::min((size_t)value, kMaxRequestBytes);
+        }
+        while (parsed.body.size() < expected) {
+            if (waitReadable(client, 5000) != 1) break;
+            char buffer[4096];
+            int got = ::recv(client, buffer, (int)sizeof(buffer), 0);
+            if (got <= 0) break;
+            parsed.body.append(buffer, (size_t)got);
+        }
+    }
+
+    LoopbackReply reply;
+    if (ok) {
+        reply = respond(parsed);
+    } else {
+        reply.status = 400;
+        reply.body = "<h1>Bad request</h1>";
+    }
+    std::string response = "HTTP/1.1 " + statusLine(reply.status) + "\r\n" +
+                           "Content-Type: " + reply.contentType + "\r\n" +
+                           "Content-Length: " + std::to_string(reply.body.size()) + "\r\n" +
+                           "Cache-Control: no-store\r\n" + "Connection: close\r\n\r\n" + reply.body;
     sendAll(client, response);
     SB_CLOSE_SOCKET(client);
 

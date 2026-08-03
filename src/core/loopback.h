@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <functional>
 #include <map>
 #include <string>
 
@@ -7,8 +8,21 @@ namespace sb {
 
 // One request as the loopback receiver saw it.
 struct LoopbackRequest {
+    std::string method = "GET";
     std::string path;                             // "/slack/callback"
     std::map<std::string, std::string> query;     // already percent-decoded
+    std::map<std::string, std::string> headers;   // names lower-cased
+    std::string body;                             // POST/PUT payload, if any
+
+    std::string header(const std::string& lowerCaseName) const;
+};
+
+// What the receiver answers with. The default is the OAuth case: an HTML page a
+// browser shows the user.
+struct LoopbackReply {
+    int status = 200;
+    std::string contentType = "text/html; charset=utf-8";
+    std::string body;
 };
 
 // A tiny HTTP receiver bound to 127.0.0.1, used to catch an OAuth redirect on
@@ -36,6 +50,13 @@ public:
     // be called again for the next request: a browser also asks for
     // /favicon.ico, and that must not be mistaken for the redirect.
     bool waitForRequest(int timeoutMs, LoopbackRequest& out, const std::string& replyHtml);
+
+    // The same, with the answer under the caller's control. A webhook receiver
+    // wants to reply with JSON and a status of its own choosing, and it wants to
+    // decide what to answer only after it has seen the request - so the reply is
+    // built by a callback rather than passed in.
+    bool waitForRequest(int timeoutMs, LoopbackRequest& out,
+                        const std::function<LoopbackReply(const LoopbackRequest&)>& respond);
 
     // Lets a waiting waitForRequest() give up. Safe to call from another thread.
     void stop();

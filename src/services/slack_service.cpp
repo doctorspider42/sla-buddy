@@ -179,7 +179,8 @@ std::string permalinkFor(const Connection& conn, const std::string& channelId,
 } // namespace
 
 bool SlackService::post(const Connection& conn, const std::string& channel, const std::string& text,
-                        const std::string& threadTs, std::string& error) {
+                        const std::string& threadTs, std::string& error, std::string* postedTs,
+                        std::string* postedChannelId) {
     std::string target = trim(channel);
     if (target.empty()) target = trim(conn.param("default_channel"));
     if (target.empty()) {
@@ -200,6 +201,63 @@ bool SlackService::post(const Connection& conn, const std::string& channel, cons
         if (joinChannel(conn, target, joinError)) res = call(conn, "chat.postMessage", body);
         else SB_LOG_DEBUG(kSrc, "could not join " + target + ": " + joinError);
     }
+    if (!res.ok) {
+        error = res.error;
+        return false;
+    }
+    if (postedTs) *postedTs = res.payload.value("ts", std::string());
+    if (postedChannelId) *postedChannelId = res.payload.value("channel", std::string());
+    return true;
+}
+
+bool SlackService::react(const Connection& conn, const std::string& channel, const std::string& ts,
+                        const std::string& emoji, std::string& error) {
+    if (trim(ts).empty()) {
+        error = "no message timestamp - a reaction needs the message it belongs to";
+        return false;
+    }
+    std::string name = trim(emoji);
+    // Slack wants the bare name; the colons people copy out of Slack are not part
+    // of it, and neither is the skin tone suffix a picker adds.
+    while (!name.empty() && name.front() == ':') name.erase(name.begin());
+    while (!name.empty() && name.back() == ':') name.pop_back();
+    if (name.empty()) {
+        error = "no emoji name given";
+        return false;
+    }
+
+    std::string channelId, channelName;
+    if (!resolveChannel(conn, channel, channelId, channelName, error)) return false;
+
+    json body;
+    body["channel"] = channelId;
+    body["timestamp"] = trim(ts);
+    body["name"] = name;
+    SlackCall res = call(conn, "reactions.add", body);
+    // The same reaction twice is the flow having run twice, not a failure worth
+    // stopping a run over.
+    if (!res.ok && res.apiError == "already_reacted") return true;
+    if (!res.ok) {
+        error = res.error;
+        return false;
+    }
+    return true;
+}
+
+bool SlackService::update(const Connection& conn, const std::string& channel, const std::string& ts,
+                         const std::string& text, std::string& error) {
+    if (trim(ts).empty()) {
+        error = "no message timestamp - there is nothing to edit";
+        return false;
+    }
+    std::string channelId, channelName;
+    if (!resolveChannel(conn, channel, channelId, channelName, error)) return false;
+
+    json body;
+    body["channel"] = channelId;
+    body["ts"] = trim(ts);
+    body["text"] = text;
+    SlackCall res = call(conn, "chat.update", body);
     if (!res.ok) {
         error = res.error;
         return false;
