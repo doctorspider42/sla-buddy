@@ -115,9 +115,10 @@ banner across the top and go out through the project's alert channel.
   test run, watching). Each step has a *Take me there* button, and the strip
   disappears on its own once the list is done.
 - **Templates** - *More actions > New from template* drops in a working
-  flow: answer SLA e-mail, answer SLA requests on Slack, or a daily report from
-  the database. Nobody builds a graph from an empty canvas; you take one that
-  runs and change the address in it. Template flows start disabled.
+  flow: answer SLA e-mail, answer SLA requests on Slack, a daily report from
+  the database, or incidents arriving on a webhook. Nobody builds a graph from an
+  empty canvas; you take one that runs and change the address in it. Template
+  flows start disabled.
 - **Undo** - `Ctrl+Z` undoes any edit, including a deleted node or flow, for as
   long as the app is open. Saving also keeps the last three versions of
   `config.json` next to it: *More actions > Restore a saved version*.
@@ -148,25 +149,83 @@ E-mail arrives → filter: sender → filter: subject → AI: process text
 
 ## Nodes
 
-**Triggers** - e-mail arrives (IMAP polling), Slack message arrives (channel
-polling), schedule, SQL query returns rows, manual/test.
+**Triggers**
 
-**Filters** - sender, subject, any field. Filters have two outputs (`match` /
-`no match`), so the "didn't match" case can be wired somewhere instead of
-vanishing.
+| Node | Watches |
+| --- | --- |
+| E-mail arrives | an IMAP folder; one run per new message |
+| Slack message arrives | one channel; one run per new message |
+| Schedule | an interval, or a time of day on the days you pick |
+| SQL query returns rows | a query; one run per row, each row handled once |
+| Webhook arrives | an HTTP port on this machine; one run per call |
+| HTTP endpoint has something | a REST endpoint; one run per item in the answer |
+| File appears in a folder | a folder; one run per new or changed file |
+| Manual / test | nothing - you fire it by hand |
 
-**AI** - three node types:
+**Filters** - sender, subject, any field, business hours. Filters have two
+outputs, so the "didn't match" case can be wired somewhere instead of vanishing.
+*Filter: any field* carries the operators a support rule needs - `contains`,
+`starts with`, `one of`, `regex` (with the first capture group stored in a
+variable), `number >=`, and `older than (hours)` for the question an SLA is
+actually about. *Filter: business hours* splits by the clock on the wall:
+`inside` and `outside`, with a window that may run past midnight.
+
+**AI** - four node types:
 - *AI: process text* - one prompt, the answer lands in a variable.
 - *AI: decide* - you define the choices; the node grows one output pin per
   choice and the AI picks exactly one. A fallback choice can be set for when
   the model answers something off-script.
+- *AI: extract fields* - you name the fields ("priority: one of P1, P2, P3") and
+  get one variable per field. This is what turns a mail into data the rest of the
+  flow can branch on without asking the model a second time.
 - *AI: fix it (agent)* - runs an agentic CLI (Claude Code / Copilot CLI) on a
   task in a working directory, optionally inside a fresh git worktree.
 
-**Actions** - send e-mail, Slack message, SQL statement, HTTP request, shell
-command, close ticket, note.
+**Actions** - send e-mail (with Cc, Bcc and an HTML body), Slack message, Slack
+reaction, edit a Slack message, SQL statement, HTTP request, shell command, write
+to a file, close ticket, note.
 
-**Control** - set variable, wait, raise error.
+**Control** - set variable, wait, route by value, only once per key, read JSON,
+stop here, raise error.
+
+### Deciding without a model
+
+Two nodes exist so that a model is not asked what a computer already knows:
+
+- **Route by value** takes one value and grows an output per pattern, plus an
+  `else`. "priority is P1" costs nothing, takes no time and decides the same way
+  every single run. Keep *AI: decide* for the questions that need judgement.
+- **Only once per key** remembers what it has already handled and sends a repeat
+  down its own output. It is the difference between one answer per ticket and one
+  answer per poll - a mail delivered twice, a query that keeps returning the same
+  row, a webhook that retries.
+
+### Retrying instead of failing
+
+Every node that reaches the outside world has **Retry this many times** and a
+delay under *More settings*. A mail server that is busy for a second is not a
+failed SLA. The default is 0, which fails on the first try; the timeline says how
+many tries a step took, and a failure that survived them says so too.
+
+### The webhook trigger
+
+*Webhook arrives* opens a port on **127.0.0.1 only** - nothing on the network can
+reach it. That is deliberate: an app that opened a port to the world would be a
+server nobody reviewed. To take calls from a ticket system on the internet, point
+a tunnel at it (`ngrok http 53690`, a reverse proxy on the same machine, an SSH
+forward) and keep the decision about exposure where it belongs.
+
+- A **shared secret** may be required as `X-SLA-Token`, as
+  `Authorization: Bearer <secret>` or as `?token=`. Without a match the call is
+  answered `401` and starts nothing, and the trigger reports it as a problem.
+- Calls to another path are answered `404`.
+- The caller gets its answer - the *Answer with* body, `200` - before the flow
+  runs. A webhook wants a fast acknowledgement, not the result.
+- Calls that arrive between two checks wait in the socket's queue, so nothing is
+  lost between polls; with the default two-second check they wait no longer than
+  that.
+- The JSON body is unpacked into `{{webhook.json.*}}`, the query string into
+  `{{webhook.query.*}}`, and the raw body is always in `{{webhook.body}}`.
 
 ### The Slack trigger
 
@@ -192,7 +251,11 @@ channels*). Private channels always need a real invitation - no permission lets
 an app walk into one.
 
 To answer in the same thread, put `{{slack.thread_ts}}` into the *Answer in
-thread* field of a **Send Slack message** node.
+thread* field of a **Send Slack message** node. That node also stores the id of
+what it just posted in `{{slack.posted_ts}}`, which is what **Add a Slack
+reaction** and **Edit a Slack message** need: react with `:eyes:` when the run
+starts, then rewrite the same message with the answer instead of posting a second
+one nobody reads.
 
 Every node that can fail (all AI and action nodes) has an extra `on error`
 output. Wire it and a failure becomes a handled branch; leave it unwired and the
@@ -200,13 +263,24 @@ run is marked failed, which triggers the alert.
 
 ### Variables
 
-Text fields accept `{{variable}}` placeholders, filled in at run time. The
-e-mail trigger provides `email.from`, `email.subject`, `email.body`,
-`email.date`, `email.message_id`, ...; the Slack trigger provides `slack.text`,
-`slack.user_name`, `slack.channel`, `slack.thread_ts`, `slack.permalink`, ...;
-a SQL trigger provides `row.<column>`;
-AI nodes write into the variable you name. The inspector lists what is available
-at the selected node.
+Text fields accept `{{variable}}` placeholders, filled in at run time.
+
+| Where it comes from | What you get |
+| --- | --- |
+| E-mail trigger | `email.from`, `email.subject`, `email.body`, `email.date`, `email.message_id`, ... |
+| Slack trigger | `slack.text`, `slack.user_name`, `slack.channel_id`, `slack.thread_ts`, `slack.permalink`, ... |
+| SQL trigger | `row.<column>`, `row.json`, `row.count` |
+| Webhook trigger | `webhook.body`, `webhook.method`, `webhook.json.<field>`, `webhook.query.<name>` |
+| HTTP trigger | `http.status`, `http.response`, `http.json.<field>`, `item.<field>` per list entry |
+| Folder trigger | `file.path`, `file.name`, `file.size`, `file.modified`, `file.content` |
+| Schedule trigger | `tick.time` |
+| AI and action nodes | the variable you name; *AI: extract fields* and *Read JSON* write one per field |
+
+Nested JSON keeps going: `{{webhook.json.issue.fields.summary}}` works, and a
+list reports its length as `{{webhook.json.items.count}}`. The inspector lists
+what is available at the selected node, and clicking one writes it into the field
+you were last typing in. A `{{name}}` nothing defines is called out in red rather
+than quietly sent as text.
 
 ## Connections
 
@@ -292,7 +366,9 @@ the diff. Worktrees created by SLA Buddy live under the config directory.
 
 - **Dry run** (page header or Settings) runs everything - polling, filters, AI calls - but logs
   outbound actions instead of performing them. Timeline steps are marked
-  `DRY RUN`.
+  `DRY RUN`. That includes writing files, Slack reactions and edits.
+- A webhook trigger is bound to `127.0.0.1`, so nothing outside this machine can
+  reach it, and the port is given back the moment watching stops.
 - Starting the watch loop lists every node that reaches the outside world and
   asks for confirmation first.
 - Alerts about repeated identical failures are rate-limited to one per five
@@ -381,6 +457,12 @@ be picked up with *More actions > Reload from disk*.
   the app closes are never written.
 - Handled e-mail UIDs are also tracked in memory. Leave *Mark as read after
   handling* on so a restart does not reprocess a mailbox.
+- Everything else that remembers "already handled" - the *Only once per key*
+  node, the SQL trigger's unique column, the HTTP trigger's unique field, the
+  folder trigger - lives in memory as well, and starts empty after a restart. That
+  is on purpose: a stale memory on disk is worse than one honest repeat. Where a
+  repeat must never happen, make the flow write its own mark (a column, a file, a
+  label) and filter on that.
 - The Slack trigger's position in the channel is memory only too: after a
   restart it starts from "now" again, so messages written while the app was
   closed are not picked up.

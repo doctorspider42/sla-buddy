@@ -6,8 +6,11 @@
 
 #include <json.hpp>
 
+#include "core/http.h"
+#include "core/jsonvars.h"
 #include "core/log.h"
 #include "core/paths.h"
+#include "core/schedule.h"
 #include "core/strutil.h"
 #include "engine/executor.h"
 #include "model/nodespec.h"
@@ -21,7 +24,10 @@ namespace sb {
 
 namespace {
 constexpr const char* kSrc = "engine";
-constexpr int kWorkerCount = 4;
+// Six rather than four: a webhook trigger is checked every couple of seconds and
+// a "Wait" node occupies its worker for as long as it waits, so a busy workspace
+// should not be able to run out of hands.
+constexpr int kWorkerCount = 6;
 constexpr double kAlertDedupeSeconds = 300.0;
 // A trigger is quiet once nothing has checked it for this long.
 constexpr double kQuietFloorSeconds = 90.0;
@@ -37,7 +43,14 @@ std::string triggerKey(const std::string& projectId, const std::string& flowId, 
 
 bool isPollingTrigger(const std::string& type) {
     return type == "trigger.email" || type == "trigger.schedule" || type == "trigger.sql" ||
-           type == "trigger.slack";
+           type == "trigger.slack" || type == "trigger.webhook" || type == "trigger.http" ||
+           type == "trigger.file";
+}
+
+// A schedule node that fires at a time of day rather than on an interval.
+bool isClockSchedule(const FlowNode& node) {
+    return node.type == "trigger.schedule" &&
+           node.param("mode", "every N seconds") == "at a time of day";
 }
 
 std::map<std::string, std::string> slackVars(const SlackFetchResult& fetch,
@@ -289,13 +302,15 @@ void Engine::startProjects(const std::vector<std::string>& projectIds) {
         for (auto& [key, state] : triggers_) {
             if (!added.count(state.projectId)) continue;
             bool immediate = true;
+            double delay = state.intervalSeconds;
             if (state.nodeType == "trigger.schedule") {
                 Project* project = cfg.findProject(state.projectId);
                 Flow* flow = project ? project->findFlow(state.flowId) : nullptr;
                 const FlowNode* node = flow ? flow->findNode(state.nodeId) : nullptr;
                 immediate = node && node->paramBool("run_on_start", false);
+                if (node) delay = nextDelayFor(*node, state);
             }
-            nextDue_[key] = immediate ? now + 1.0 + 0.4 * index : now + state.intervalSeconds;
+            nextDue_[key] = immediate ? now + 1.0 + 0.4 * index : now + delay;
             state.secondsUntilNext = nextDue_[key] - now;
             // The silence clock only means anything while watching, so every
             // trigger gets a fresh one instead of counting the paused hours.
@@ -359,6 +374,9 @@ void Engine::stop() {
             state.secondsUntilNext = 0.0;
         }
     }
+    // Nothing is listening any more, so the ports go back: leaving them open
+    // would be a service the user did not ask for.
+    closeWebhooks(nullptr);
     SB_LOG_INFO(kSrc, "watching stopped");
 }
 
@@ -430,6 +448,105 @@ void Engine::schedulerLoop() {
 }
 
 // ------------------------------------------------------------------ triggers
+double Engine::nextDelayFor(const FlowNode& node, const TriggerState& state) const {
+    if (!isClockSchedule(node)) return std::max(1, state.intervalSeconds);
+    DayMask days = parseDays(node.param("days", "Mon-Fri"));
+    int at = 0;
+    if (!parseTimeOfDay(node.param("at_time", "08:30"), at) || !days.any()) {
+        // A node nobody can read the time off should not spin: it is checked once
+        // an hour, says so on the canvas, and fires nothing.
+        return 3600.0;
+    }
+    double seconds = secondsUntilNextOccurrence(at, days, std::time(nullptr));
+    return seconds > 0.0 ? seconds : 3600.0;
+}
+
+std::shared_ptr<LoopbackServer> Engine::webhookListener(const std::string& triggerKey, int port,
+                                                        std::string& error) {
+    std::lock_guard<std::mutex> lock(webhookMutex_);
+    auto it = webhooks_.find(triggerKey);
+    if (it != webhooks_.end() && it->second.port == port && it->second.server &&
+        it->second.server->listening())
+        return it->second.server;
+
+    // The port changed, or this is the first check: the old socket has to go
+    // before the new one can have it.
+    if (it != webhooks_.end() && it->second.server) it->second.server->close();
+
+    WebhookListener listener;
+    listener.port = port;
+    listener.server = std::make_shared<LoopbackServer>();
+    if (!listener.server->listenOn(port, error)) {
+        webhooks_.erase(triggerKey);
+        return nullptr;
+    }
+    SB_LOG_INFO(kSrc, "webhook listening on http://127.0.0.1:" + std::to_string(port));
+    webhooks_[triggerKey] = listener;
+    return listener.server;
+}
+
+void Engine::closeWebhooks(const std::function<bool(const std::string&)>& keep) {
+    std::lock_guard<std::mutex> lock(webhookMutex_);
+    for (auto it = webhooks_.begin(); it != webhooks_.end();) {
+        if (keep && keep(it->first)) {
+            ++it;
+            continue;
+        }
+        if (it->second.server) {
+            it->second.server->stop();
+            it->second.server->close();
+        }
+        it = webhooks_.erase(it);
+    }
+}
+
+bool Engine::rememberKey(const std::string& scope, const std::string& key, double windowSeconds,
+                         int maxKeys, std::string& firstSeenOut) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    SeenKeys& set = seen_[scope];
+    double now = monoNow();
+
+    // Expiring on the way in keeps the memory from growing for a flow that runs
+    // once an hour with a window of a day.
+    if (windowSeconds > 0.0) {
+        while (!set.order.empty()) {
+            auto oldest = set.entries.find(set.order.front());
+            if (oldest == set.entries.end()) {
+                set.order.pop_front();
+                continue;
+            }
+            if (now - oldest->second.first <= windowSeconds) break;
+            set.entries.erase(oldest);
+            set.order.pop_front();
+        }
+    }
+
+    auto existing = set.entries.find(key);
+    if (existing != set.entries.end()) {
+        firstSeenOut = existing->second.second;
+        return false;
+    }
+
+    firstSeenOut = clockHM();
+    set.entries[key] = {now, firstSeenOut};
+    set.order.push_back(key);
+    while ((int)set.entries.size() > std::max(10, maxKeys) && !set.order.empty()) {
+        std::string oldest = set.order.front();
+        set.order.pop_front();
+        set.entries.erase(oldest);
+    }
+    return true;
+}
+
+std::set<std::string> Engine::rememberedKeys(const std::string& scope) const {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    std::set<std::string> out;
+    auto it = seen_.find(scope);
+    if (it == seen_.end()) return out;
+    for (const auto& [key, when] : it->second.entries) out.insert(key);
+    return out;
+}
+
 void Engine::rebuildTriggers() {
     Config cfg = configSnapshot();
     std::lock_guard<std::mutex> lock(stateMutex_);
@@ -475,6 +592,29 @@ void Engine::rebuildTriggers() {
                     state.description = conn ? (conn->param("driver", "sql") + " " +
                                                 conn->param("database", ""))
                                              : "no database selected";
+                } else if (node->type == "trigger.webhook") {
+                    state.intervalSeconds = std::max(1, node->paramInt("poll_seconds", 2));
+                    state.description = "listening on http://127.0.0.1:" +
+                                        std::to_string(node->paramInt("port", 53690)) +
+                                        node->param("path", "/sla");
+                } else if (node->type == "trigger.http") {
+                    state.intervalSeconds = std::max(5, node->paramInt("poll_seconds", 120));
+                    state.description = node->param("method", "GET") + " " +
+                                        truncate(node->param("url"), 60);
+                } else if (node->type == "trigger.file") {
+                    state.intervalSeconds = std::max(5, node->paramInt("poll_seconds", 60));
+                    std::string dir = trim(node->param("directory"));
+                    state.description = dir.empty() ? "no folder selected" : ("folder " + dir);
+                } else if (isClockSchedule(*node)) {
+                    DayMask days = parseDays(node->param("days", "Mon-Fri"));
+                    int at = 0;
+                    bool valid = parseTimeOfDay(node->param("at_time", "08:30"), at) && days.any();
+                    // The nominal period is the longest legitimate silence, so a
+                    // schedule that only fires on Mondays is not reported as
+                    // stuck on a Wednesday.
+                    state.intervalSeconds = largestGapDays(days) * 24 * 3600;
+                    state.description = valid ? (days.label() + " at " + formatTimeOfDay(at))
+                                              : "the time or the days are not readable";
                 } else {
                     state.intervalSeconds = std::max(5, node->paramInt("interval_seconds", 300));
                     state.description = "every " + humanDuration(state.intervalSeconds);
@@ -504,6 +644,11 @@ void Engine::rebuildTriggers() {
     lastCheckMono_ = std::move(freshLastCheck);
     stats_.enabledTriggers = enabled;
     stats_.projectsWatching = (int)watchedProjectIds_.size();
+
+    // A webhook whose node was deleted, renumbered or disabled has to give its
+    // port back, or the next edit cannot bind it again. Locks are always taken in
+    // this order - state, then webhooks - and never the other way round.
+    closeWebhooks([this](const std::string& key) { return triggers_.count(key) != 0; });
 }
 
 void Engine::pollTrigger(const std::string& key) {
@@ -542,11 +687,7 @@ void Engine::pollTrigger(const std::string& key) {
             result = "no mailbox connection is selected on the trigger";
             ok = false;
         } else {
-            std::set<std::string> seen;
-            {
-                std::lock_guard<std::mutex> lock(stateMutex_);
-                seen = seenUids_[key];
-            }
+            std::set<std::string> seen = rememberedKeys("uid/" + key);
             std::string folder = node->param("folder", "INBOX");
             EmailFetchResult fetch = EmailService::fetch(*conn, folder,
                                                         node->paramBool("unseen_only", true),
@@ -572,12 +713,8 @@ void Engine::pollTrigger(const std::string& key) {
                         {"email.date", msg.date},
                         {"email.message_id", msg.messageId},
                     };
-                    {
-                        std::lock_guard<std::mutex> lock(stateMutex_);
-                        auto& set = seenUids_[key];
-                        set.insert(msg.uid);
-                        if (set.size() > 2000) set.erase(set.begin());
-                    }
+                    std::string firstSeen;
+                    rememberKey("uid/" + key, msg.uid, 0.0, 2000, firstSeen);
                     executeFlow(*projectPtr, *flowPtr, node->id,
                                 "mail from " + (msg.from.empty() ? "?" : msg.from) + ": " +
                                     truncate(msg.subject, 60),
@@ -656,24 +793,49 @@ void Engine::pollTrigger(const std::string& key) {
                 result = "no matching rows";
             } else {
                 int maxRows = std::max(1, node->paramInt("max_rows", 10));
-                int taken = std::min<int>(maxRows, (int)query.rows.size());
-                result = countOf((int)query.rows.size(), "row") + ", handling " +
-                         std::to_string(taken);
-                for (int i = 0; i < taken; ++i) {
+                std::string uniqueColumn = trim(node->param("unique_column"));
+                int skipped = 0;
+                for (size_t i = 0; i < query.rows.size() && fired < maxRows; ++i) {
                     if (stopRequested_) break;
                     std::map<std::string, std::string> vars;
-                    for (const auto& [column, value] : query.rowMap((size_t)i))
+                    for (const auto& [column, value] : query.rowMap(i))
                         vars["row." + column] = value;
-                    vars["row.json"] = query.rowJson((size_t)i);
+                    vars["row.json"] = query.rowJson(i);
                     vars["row.count"] = std::to_string(query.rows.size());
+
+                    // A query that does not change what it selects would otherwise
+                    // start the same flow on every check.
+                    if (!uniqueColumn.empty()) {
+                        auto it = vars.find("row." + uniqueColumn);
+                        if (it == vars.end()) {
+                            result = "the query has no column called '" + uniqueColumn + "'";
+                            ok = false;
+                            break;
+                        }
+                        std::string firstSeen;
+                        if (!rememberKey("row/" + key, it->second, 0.0, 5000, firstSeen)) {
+                            ++skipped;
+                            continue;
+                        }
+                    }
                     executeFlow(*projectPtr, *flowPtr, node->id,
                                 "row " + std::to_string(i + 1) + " of " +
                                     std::to_string(query.rows.size()),
                                 vars);
                     ++fired;
                 }
+                if (ok)
+                    result = countOf((int)query.rows.size(), "row") + ", handling " +
+                             std::to_string(fired) +
+                             (skipped > 0 ? " (" + std::to_string(skipped) + " already handled)" : "");
             }
         }
+    } else if (node->type == "trigger.webhook") {
+        pollWebhook(*projectPtr, *flowPtr, *node, key, result, ok, fired);
+    } else if (node->type == "trigger.http") {
+        pollHttp(*projectPtr, *flowPtr, *node, key, result, ok, fired);
+    } else if (node->type == "trigger.file") {
+        pollFolder(*projectPtr, *flowPtr, *node, key, result, ok, fired);
     }
 
     int healed = 0;
@@ -687,9 +849,10 @@ void Engine::pollTrigger(const std::string& key) {
             it->second.lastOk = ok;
             it->second.checks += 1;
             it->second.fires += fired;
-            it->second.secondsUntilNext = it->second.intervalSeconds;
+            double delay = node ? nextDelayFor(*node, it->second) : it->second.intervalSeconds;
+            it->second.secondsUntilNext = delay;
             it->second.secondsSinceLastCheck = 0.0;
-            nextDue_[key] = monoNow() + it->second.intervalSeconds;
+            nextDue_[key] = monoNow() + delay;
             lastCheckMono_[key] = monoNow();
         }
         stats_.checksTotal += 1;
@@ -719,6 +882,263 @@ void Engine::pollTrigger(const std::string& key) {
                                     " could not run",
                       result, state.projectId, {}, key);
     }
+}
+
+// ------------------------------------------------------- the newer triggers
+void Engine::pollWebhook(const Project& project, const Flow& flow, const FlowNode& node,
+                         const std::string& key, std::string& result, bool& ok, int& fired) {
+    int port = std::max(1, std::min(65535, node.paramInt("port", 53690)));
+    std::string path = trim(node.param("path", "/sla"));
+    if (path.empty() || path[0] != '/') path = "/" + path;
+    std::string secret = trim(resolveSecret(node.param("secret")));
+    std::string reply = node.param("reply", "{\"ok\":true}");
+
+    std::string error;
+    std::shared_ptr<LoopbackServer> server = webhookListener(key, port, error);
+    if (!server) {
+        result = error + " - pick another port on the node";
+        ok = false;
+        return;
+    }
+
+    int maxCalls = std::max(1, node.paramInt("max_per_poll", 10));
+    int rejected = 0, wrongPath = 0;
+    for (int i = 0; i < maxCalls && !stopRequested_; ++i) {
+        LoopbackRequest request;
+        bool accepted = false;
+        // The answer goes back before the flow runs: a webhook wants to know that
+        // the call arrived, not to wait for an AI to think.
+        bool got = server->waitForRequest(50, request, [&](const LoopbackRequest& call) {
+            LoopbackReply answer;
+            if (call.path != path) {
+                answer.status = 404;
+                answer.contentType = "text/plain; charset=utf-8";
+                answer.body = "no such path";
+                return answer;
+            }
+            if (!secret.empty()) {
+                std::string offered = call.header("x-sla-token");
+                if (offered.empty()) {
+                    std::string authorization = call.header("authorization");
+                    if (startsWithCI(authorization, "bearer ")) offered = trim(authorization.substr(7));
+                }
+                if (offered.empty()) {
+                    auto it = call.query.find("token");
+                    if (it != call.query.end()) offered = it->second;
+                }
+                if (offered != secret) {
+                    answer.status = 401;
+                    answer.contentType = "text/plain; charset=utf-8";
+                    answer.body = "wrong or missing token";
+                    return answer;
+                }
+            }
+            accepted = true;
+            answer.status = 200;
+            answer.contentType = "application/json; charset=utf-8";
+            answer.body = reply;
+            return answer;
+        });
+        if (!got) break;
+        if (!accepted) {
+            if (request.path != path) ++wrongPath;
+            else ++rejected;
+            continue;
+        }
+
+        std::map<std::string, std::string> vars{
+            {"webhook.method", request.method},
+            {"webhook.path", request.path},
+            {"webhook.body", request.body},
+            {"webhook.received", nowIso()},
+        };
+        for (const auto& [name, value] : request.query) vars["webhook.query." + name] = value;
+        try {
+            json parsed = json::parse(request.body);
+            jsonToVariables(parsed, "webhook.json", vars);
+        } catch (const std::exception&) {
+            // A form post or a plain text body is not an error; the body is there
+            // for a filter to look at either way.
+        }
+        executeFlow(project, flow, node.id,
+                    "webhook " + request.method + " " + request.path, vars);
+        ++fired;
+    }
+
+    if (fired > 0) result = countOf(fired, "call") + " received";
+    else if (rejected > 0) result = countOf(rejected, "call") + " refused - wrong token";
+    else if (wrongPath > 0) result = countOf(wrongPath, "call") + " to another path, answered 404";
+    else result = "listening on http://127.0.0.1:" + std::to_string(port) + path;
+    if (rejected > 0) ok = false;
+}
+
+void Engine::pollHttp(const Project& project, const Flow& flow, const FlowNode& node,
+                      const std::string& key, std::string& result, bool& ok, int& fired) {
+    HttpRequest req;
+    req.method = node.param("method", "GET");
+    req.url = trim(node.param("url"));
+    req.body = node.param("body");
+    req.timeoutMs = std::max(1, node.paramInt("timeout_seconds", 30)) * 1000;
+    req.insecure = node.paramBool("insecure_tls", false);
+    for (const auto& line : splitLines(node.param("headers")))
+        if (!trim(line).empty()) req.headers.push_back(trim(line));
+    if (req.url.empty()) {
+        result = "no URL is set on the trigger";
+        ok = false;
+        return;
+    }
+
+    HttpResponse res = httpRequest(req);
+    if (!res.ok()) {
+        result = res.failureReason();
+        ok = false;
+        return;
+    }
+
+    std::map<std::string, std::string> base{
+        {"http.status", std::to_string(res.status)},
+        {"http.response", res.body},
+    };
+    json parsed;
+    bool isJson = true;
+    try {
+        parsed = json::parse(res.body);
+        jsonToVariables(parsed, "http.json", base);
+    } catch (const std::exception&) {
+        isJson = false;
+    }
+
+    std::string itemsPath = trim(node.param("items_path"));
+    if (itemsPath.empty()) {
+        // No list: the answer as a whole is the event. Firing on every check would
+        // turn a status endpoint into a run every two minutes, so the switch to
+        // only react to a change matters here.
+        if (node.paramBool("only_when_changed", false)) {
+            bool changed = true;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                auto it = lastHttpBody_.find(key);
+                changed = it == lastHttpBody_.end() || it->second != res.body;
+                lastHttpBody_[key] = res.body;
+            }
+            if (!changed) {
+                result = "HTTP " + std::to_string(res.status) + ", unchanged";
+                return;
+            }
+        }
+        executeFlow(project, flow, node.id,
+                    "HTTP " + std::to_string(res.status) + " from " + truncate(req.url, 50), base);
+        ++fired;
+        result = "HTTP " + std::to_string(res.status) + ", one run started";
+        return;
+    }
+
+    if (!isJson) {
+        result = "the answer is not JSON, so there is no list to read";
+        ok = false;
+        return;
+    }
+    json items;
+    if (!jsonAtPath(parsed, itemsPath, items) || !items.is_array()) {
+        result = "'" + itemsPath + "' is not a list in the answer";
+        ok = false;
+        return;
+    }
+    if (items.empty()) {
+        result = "HTTP " + std::to_string(res.status) + ", the list is empty";
+        return;
+    }
+
+    std::string uniqueField = trim(node.param("unique_field"));
+    int maxItems = std::max(1, node.paramInt("max_items", 10));
+    int skipped = 0;
+    for (size_t i = 0; i < items.size() && fired < maxItems; ++i) {
+        if (stopRequested_) break;
+        const json& item = items[i];
+        std::map<std::string, std::string> vars = base;
+        jsonToVariables(item, "item", vars);
+        vars["item.json"] = item.dump();
+        vars["item.index"] = std::to_string(i + 1);
+
+        if (!uniqueField.empty()) {
+            json id;
+            std::string idText;
+            if (jsonAtPath(item, uniqueField, id)) idText = jsonValueToText(id);
+            if (idText.empty()) idText = item.dump();   // no id: the item itself is the id
+            std::string firstSeen;
+            if (!rememberKey("item/" + key, idText, 0.0, 5000, firstSeen)) {
+                ++skipped;
+                continue;
+            }
+        }
+        executeFlow(project, flow, node.id,
+                    "item " + std::to_string(i + 1) + " of " + std::to_string(items.size()), vars);
+        ++fired;
+    }
+    result = countOf((int)items.size(), "item") + ", handling " + std::to_string(fired) +
+             (skipped > 0 ? " (" + std::to_string(skipped) + " already handled)" : "");
+}
+
+void Engine::pollFolder(const Project& project, const Flow& flow, const FlowNode& node,
+                        const std::string& key, std::string& result, bool& ok, int& fired) {
+    std::string directory = trim(node.param("directory"));
+    std::vector<FileEntry> files;
+    std::string error;
+    if (!listFiles(directory, files, error)) {
+        result = error;
+        ok = false;
+        return;
+    }
+
+    std::vector<std::string> patterns = parseList(node.param("patterns"));
+    bool watchChanges = node.param("on", "new files") != "new files";
+    int maxFiles = std::max(1, node.paramInt("max_per_poll", 5));
+    bool readContent = node.paramBool("read_content", true);
+    long long maxBytes = std::max(0, node.paramInt("max_bytes", 262144));
+
+    int matching = 0, skipped = 0;
+    for (const auto& file : files) {
+        if (stopRequested_) break;
+        if (!patterns.empty()) {
+            bool matched = false;
+            for (const auto& pattern : patterns)
+                if (globMatch(pattern, file.name)) matched = true;
+            if (!matched) continue;
+        }
+        ++matching;
+        if (fired >= maxFiles) continue;
+
+        // Watching for changes means the version is part of the identity; watching
+        // for new files means the name alone is.
+        std::string identity = watchChanges ? file.path + "|" + std::to_string(file.modified) + "|" +
+                                                  std::to_string(file.size)
+                                            : file.path;
+        std::string firstSeen;
+        if (!rememberKey("file/" + key, identity, 0.0, 5000, firstSeen)) {
+            ++skipped;
+            continue;
+        }
+
+        std::map<std::string, std::string> vars{
+            {"file.path", file.path},
+            {"file.name", file.name},
+            {"file.size", std::to_string(file.size)},
+            {"file.modified", formatTimestamp((std::time_t)file.modified)},
+        };
+        if (readContent) {
+            std::string content;
+            if (file.size <= maxBytes && readFile(file.path, content)) vars["file.content"] = content;
+            else if (file.size > maxBytes)
+                vars["file.content"] = "";   // too big on purpose, not missing by accident
+        }
+        executeFlow(project, flow, node.id, "file " + file.name, vars);
+        ++fired;
+    }
+
+    if (fired > 0) result = countOf(fired, "new file") + " in " + directory;
+    else if (matching == 0) result = "no matching file in the folder";
+    else result = countOf(matching, "file") + ", nothing new" +
+                  (skipped > 0 ? " (" + std::to_string(skipped) + " already handled)" : "");
 }
 
 // ------------------------------------------------------------------ run flow
@@ -825,6 +1245,79 @@ void Engine::runManually(const std::string& projectId, const std::string& flowId
                 }
                 vars = slackVars(fetch, fetch.messages.back());
             }
+        } else if (node->type == "trigger.webhook") {
+            // Nobody can be asked to curl the port while the dialog is open, so a
+            // test run works with a payload that looks like the real thing.
+            vars = {{"webhook.method", "POST"},
+                    {"webhook.path", node->param("path", "/sla")},
+                    {"webhook.received", nowIso()},
+                    {"webhook.body", "{\"id\":\"TEST-1\",\"priority\":\"P1\",\"summary\":\"Test "
+                                     "call from SLA Buddy\"}"}};
+            try {
+                jsonToVariables(json::parse(vars["webhook.body"]), "webhook.json", vars);
+            } catch (const std::exception&) {
+            }
+        } else if (node->type == "trigger.http") {
+            HttpRequest req;
+            req.method = node->param("method", "GET");
+            req.url = trim(node->param("url"));
+            req.body = node->param("body");
+            req.timeoutMs = std::max(1, node->paramInt("timeout_seconds", 30)) * 1000;
+            req.insecure = node->paramBool("insecure_tls", false);
+            for (const auto& line : splitLines(node->param("headers")))
+                if (!trim(line).empty()) req.headers.push_back(trim(line));
+            HttpResponse res = httpRequest(req);
+            if (!res.ok()) {
+                reportProblem("trigger", project->name + ": the test call failed",
+                              res.failureReason(), project->id, {}, key);
+                return;
+            }
+            vars["http.status"] = std::to_string(res.status);
+            vars["http.response"] = res.body;
+            try {
+                json parsed = json::parse(res.body);
+                jsonToVariables(parsed, "http.json", vars);
+                json items;
+                std::string itemsPath = trim(node->param("items_path"));
+                if (!itemsPath.empty() && jsonAtPath(parsed, itemsPath, items) &&
+                    items.is_array() && !items.empty()) {
+                    jsonToVariables(items[0], "item", vars);
+                    vars["item.json"] = items[0].dump();
+                    vars["item.index"] = "1";
+                }
+            } catch (const std::exception&) {
+            }
+        } else if (node->type == "trigger.file") {
+            std::vector<FileEntry> files;
+            std::string error;
+            if (!listFiles(trim(node->param("directory")), files, error)) {
+                reportProblem("trigger", project->name + ": the folder could not be read", error,
+                              project->id, {}, key);
+                return;
+            }
+            std::vector<std::string> patterns = parseList(node->param("patterns"));
+            const FileEntry* newest = nullptr;
+            for (const auto& file : files) {
+                bool matched = patterns.empty();
+                for (const auto& pattern : patterns)
+                    if (globMatch(pattern, file.name)) matched = true;
+                if (!matched) continue;
+                if (!newest || file.modified > newest->modified) newest = &file;
+            }
+            if (!newest) {
+                reportProblem("trigger", project->name + ": nothing to test with",
+                              "No matching file in that folder right now.", project->id, {}, key);
+                return;
+            }
+            vars = {{"file.path", newest->path},
+                    {"file.name", newest->name},
+                    {"file.size", std::to_string(newest->size)},
+                    {"file.modified", formatTimestamp((std::time_t)newest->modified)}};
+            std::string content;
+            if (node->paramBool("read_content", true) &&
+                newest->size <= std::max(0, node->paramInt("max_bytes", 262144)) &&
+                readFile(newest->path, content))
+                vars["file.content"] = content;
         } else if (node->type == "trigger.sql") {
             const Connection* conn = cfg.findConnection(node->param("connection"));
             if (conn) {

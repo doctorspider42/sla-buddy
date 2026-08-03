@@ -589,8 +589,13 @@ static Flow buildDailyReportFlow(const ConnIds& ids) {
     d.id = newId("flow");
     d.name = "Daily SLA report";
 
+    // A report is wanted at the hour the team reads it, not 24 hours after
+    // somebody happened to press start.
     place(d, "trigger.schedule", 40, 200,
-          {{"interval_seconds", "86400"}, {"run_on_start", "false"}});
+          {{"mode", "at a time of day"},
+           {"at_time", "08:30"},
+           {"days", "Mon-Fri"},
+           {"run_on_start", "false"}});
     place(d, "action.sql", 360, 200,
           {{"connection", ids.sql.c_str()},
            {"query", "SELECT status, count(*) AS tickets FROM tickets\n"
@@ -614,6 +619,59 @@ static Flow buildDailyReportFlow(const ConnIds& ids) {
     connect(d, 2, 0, 3);
     connect(d, 2, 1, 4);
     return d;
+}
+
+// The flow a ticket system pushes into, rather than one that goes looking. It is
+// also the tour of the nodes that do the unglamorous work: remember what has been
+// handled, read the payload, route on a value, and know what time it is.
+static Flow buildIncidentWebhookFlow(const ConnIds& ids) {
+    Flow w;
+    w.id = newId("flow");
+    w.name = "Incident webhook";
+
+    place(w, "trigger.webhook", 40, 260,
+          {{"port", "53690"}, {"path", "/tickets"}, {"poll_seconds", "2"}});
+    place(w, "control.dedupe", 340, 260,
+          {{"key", "{{webhook.json.id}}"}, {"window_hours", "24"}});
+    place(w, "ai.extract", 640, 200,
+          {{"connection", ids.ai.c_str()},
+           {"fields", "priority: one of P1, P2, P3\ncustomer: the company that reported it\n"
+                      "summary: one sentence, no more"},
+           {"text", "{{webhook.body}}"},
+           {"prefix", "ticket"}});
+    place(w, "control.route", 980, 200, {{"field", "{{ticket.priority}}"}}, {"P1", "P2"});
+    place(w, "filter.business_hours", 1300, 120,
+          {{"days", "Mon-Fri"}, {"from", "09:00"}, {"to", "17:00"}});
+    place(w, "action.slack", 1620, 60,
+          {{"connection", ids.slack.c_str()},
+           {"channel", "#sla-alerts"},
+           {"message", ":rotating_light: *P1 from {{ticket.customer}}*\n{{ticket.summary}}\n"
+                       "Ticket {{webhook.json.id}}"}});
+    place(w, "action.send_email", 1620, 240,
+          {{"connection", ids.mail.c_str()},
+           {"reply_to_sender", "false"},
+           {"subject", "[P1 out of hours] {{ticket.customer}}: {{ticket.summary}}"},
+           {"body", "A P1 arrived outside working hours.\n\n{{ticket.summary}}\n\n"
+                    "Ticket {{webhook.json.id}}\n\n{{webhook.body}}"},
+           {"retries", "3"}});
+    place(w, "action.slack", 1300, 380,
+          {{"connection", ids.slack.c_str()},
+           {"channel", "#sla-alerts"},
+           {"message", ":inbox_tray: {{ticket.priority}} from {{ticket.customer}} queued: "
+                       "{{ticket.summary}}"}});
+    place(w, "action.note", 640, 480, {{"message", "Already handled: {{webhook.json.id}}"}});
+
+    connect(w, 0, 0, 1);
+    connect(w, 1, 0, 2);   // first time -> read the payload
+    connect(w, 1, 1, 8);   // seen before -> a note, not a second answer
+    connect(w, 2, 0, 3);
+    connect(w, 2, 1, 8);   // the model failed -> a note instead of a failed run
+    connect(w, 3, 0, 4);   // P1 -> what time is it?
+    connect(w, 3, 1, 7);   // P2 -> queue it
+    connect(w, 3, 2, 7);   // anything else -> queue it as well
+    connect(w, 4, 0, 5);   // inside working hours -> the channel
+    connect(w, 4, 1, 6);   // outside -> wake somebody up by mail
+    return w;
 }
 
 Project makeSampleProject(const Config& cfg) {
@@ -648,9 +706,14 @@ std::vector<ProjectTemplate> projectTemplates() {
          "SLA are only noted.",
          "a Slack bot and an AI service"},
         {"daily-report", "Daily report from the database",
-         "Once a day a query is run, the AI turns the numbers into three sentences and posts them "
-         "to Slack.",
+         "Every weekday at 08:30 a query is run, the AI turns the numbers into three sentences and "
+         "posts them to Slack.",
          "a database, an AI service and Slack"},
+        {"incident-webhook", "Take incidents from a webhook",
+         "A ticket system calls in, the same ticket is never handled twice, the AI pulls out "
+         "priority and customer, and a P1 goes to Slack during working hours or by mail outside "
+         "them.",
+         "an AI service, Slack and a mailbox"},
     };
 }
 
@@ -672,6 +735,7 @@ Project makeTemplateProject(const std::string& templateId, const Config& cfg) {
     if (templateId == "mail-triage") p.flows.push_back(buildMailTriageFlow(ids));
     else if (templateId == "slack-requests") p.flows.push_back(buildSlackRequestFlow(ids));
     else if (templateId == "daily-report") p.flows.push_back(buildDailyReportFlow(ids));
+    else if (templateId == "incident-webhook") p.flows.push_back(buildIncidentWebhookFlow(ids));
 
     // A fresh template is not armed until it has been looked at: it points at
     // example addresses and channels, not at the user's.

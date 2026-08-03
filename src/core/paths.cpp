@@ -1,7 +1,9 @@
 #include "core/paths.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <limits.h>
 #include <sstream>
@@ -113,6 +115,13 @@ bool writeFile(const std::string& path, const std::string& contents) {
     return f.good();
 }
 
+bool appendFile(const std::string& path, const std::string& contents) {
+    std::ofstream f(path, std::ios::binary | std::ios::app);
+    if (!f) return false;
+    f.write(contents.data(), (std::streamsize)contents.size());
+    return f.good();
+}
+
 bool readFile(const std::string& path, std::string& out) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return false;
@@ -125,6 +134,42 @@ bool readFile(const std::string& path, std::string& out) {
 bool fileExists(const std::string& path) {
     struct stat st{};
     return ::stat(path.c_str(), &st) == 0;
+}
+
+// std::filesystem is the one place this project uses it: a folder watcher needs
+// names, sizes and modification times, and hand-writing that twice for Win32 and
+// POSIX would be three times the code for the same answer.
+bool listFiles(const std::string& directory, std::vector<FileEntry>& out, std::string& error) {
+    out.clear();
+    std::error_code ec;
+    std::filesystem::path root(directory);
+    if (!std::filesystem::is_directory(root, ec)) {
+        error = directory.empty() ? "no folder is set" : (directory + " is not a folder");
+        return false;
+    }
+    for (std::filesystem::directory_iterator it(root, ec), end; it != end; it.increment(ec)) {
+        if (ec) {
+            error = "could not read " + directory + ": " + ec.message();
+            return false;
+        }
+        std::error_code entryError;
+        if (!it->is_regular_file(entryError)) continue;
+        FileEntry entry;
+        entry.path = it->path().string();
+        entry.name = it->path().filename().string();
+        // Size and time come from stat rather than from std::filesystem:
+        // file_time_type has no portable way to become a time_t before C++20, and
+        // a watcher has to be able to say when the file was written.
+        struct stat st{};
+        if (::stat(entry.path.c_str(), &st) == 0) {
+            entry.size = (long long)st.st_size;
+            entry.modified = (long long)st.st_mtime;
+        }
+        out.push_back(std::move(entry));
+    }
+    std::sort(out.begin(), out.end(),
+              [](const FileEntry& a, const FileEntry& b) { return a.name < b.name; });
+    return true;
 }
 
 void removeFile(const std::string& path) { std::remove(path.c_str()); }

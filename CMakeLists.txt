@@ -89,7 +89,9 @@ add_executable(sla-buddy
   src/core/strutil.cpp
   src/core/process.cpp
   src/core/http.cpp
+  src/core/jsonvars.cpp
   src/core/loopback.cpp
+  src/core/schedule.cpp
   src/core/sha256.cpp
   src/core/version.cpp
   src/model/model.cpp
@@ -172,10 +174,14 @@ include(CTest)
 if(BUILD_TESTING)
   add_executable(sla-buddy-core-tests
     tests/core_tests.cpp
+    src/core/jsonvars.cpp
+    src/core/schedule.cpp
     src/core/sha256.cpp
+    src/core/strutil.cpp
     src/core/version.cpp)
   target_include_directories(sla-buddy-core-tests PRIVATE
     src
+    ${json_SOURCE_DIR}
     ${CMAKE_CURRENT_BINARY_DIR}/generated)
   add_test(NAME sla-buddy-core-tests COMMAND sla-buddy-core-tests)
 endif()

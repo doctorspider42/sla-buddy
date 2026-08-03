@@ -49,9 +49,23 @@ public:
 
     // Posts through chat.postMessage. `channel` may be "#name", a channel id or
     // a user id; empty falls back to the connection default. A non-empty
-    // `threadTs` answers inside that thread instead of the channel.
+    // `threadTs` answers inside that thread instead of the channel. When
+    // `postedTs` is given it receives the timestamp of the new message, which is
+    // what a later node needs to react to it or edit it.
     static bool post(const Connection& conn, const std::string& channel, const std::string& text,
-                     const std::string& threadTs, std::string& error);
+                     const std::string& threadTs, std::string& error,
+                     std::string* postedTs = nullptr, std::string* postedChannelId = nullptr);
+
+    // reactions.add - the cheapest possible "seen it" on a message, and the
+    // conventional way for a bot to acknowledge a request in a busy channel.
+    // Needs the reactions:write scope.
+    static bool react(const Connection& conn, const std::string& channel, const std::string& ts,
+                      const std::string& emoji, std::string& error);
+
+    // chat.update - rewrites a message the bot posted earlier, so a flow can
+    // replace "working on it" with the answer instead of adding a second post.
+    static bool update(const Connection& conn, const std::string& channel, const std::string& ts,
+                       const std::string& text, std::string& error);
 
     // Reads a channel through conversations.history. Messages newer than
     // `sinceTs` are returned oldest first; an empty `sinceTs` returns the newest

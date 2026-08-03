@@ -249,8 +249,9 @@ void drawTriggers(App& app, std::vector<TriggerState> triggers) {
     ImGui::BeginChild("##triggers", ImVec2(0, ImGui::GetContentRegionAvail().y * 0.55f), true);
     sectionHeader("What is being watched");
     if (triggers.empty()) {
-        textWrappedMuted("No armed trigger. Enable a workflow with an e-mail, schedule or SQL trigger "
-                         "in the workflow designer.");
+        textWrappedMuted("No armed trigger. Enable a workflow whose trigger watches something - a "
+                         "mailbox, a channel, a schedule, a query, a webhook, an endpoint or a "
+                         "folder - in the workflow designer.");
         ImGui::EndChild();
         return;
     }

@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <vector>
 
 namespace sb {
 
@@ -13,9 +14,23 @@ std::string executablePath();    // absolute path of the running SLA Buddy binar
 
 bool ensureDir(const std::string& path);
 bool writeFile(const std::string& path, const std::string& contents);
+bool appendFile(const std::string& path, const std::string& contents);
 bool readFile(const std::string& path, std::string& out);
 bool fileExists(const std::string& path);
 void removeFile(const std::string& path);
+
+// One file in a watched folder.
+struct FileEntry {
+    std::string path;
+    std::string name;
+    long long size = 0;
+    long long modified = 0;    // seconds since the epoch, as stat reports them
+};
+
+// Regular files in `directory`, sorted by name. False leaves a readable reason
+// in `error` - a folder that does not exist is a configuration mistake worth
+// reporting on the node, not an empty result.
+bool listFiles(const std::string& directory, std::vector<FileEntry>& out, std::string& error);
 std::string envOr(const char* name, const std::string& fallback);
 
 // Resolves values like "env:OPENAI_API_KEY" to the environment variable, so

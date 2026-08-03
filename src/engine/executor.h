@@ -36,15 +36,27 @@ private:
     NodeOutcome runNode(const FlowNode& node);
 
     NodeOutcome runFilter(const FlowNode& node);
+    NodeOutcome runBusinessHours(const FlowNode& node);
     NodeOutcome runAiProcess(const FlowNode& node);
     NodeOutcome runAiChoice(const FlowNode& node);
+    NodeOutcome runAiExtract(const FlowNode& node);
     NodeOutcome runAiAgent(const FlowNode& node);
     NodeOutcome runSendEmail(const FlowNode& node);
     NodeOutcome runSlack(const FlowNode& node);
+    NodeOutcome runSlackReact(const FlowNode& node);
+    NodeOutcome runSlackUpdate(const FlowNode& node);
     NodeOutcome runSql(const FlowNode& node);
     NodeOutcome runHttp(const FlowNode& node);
     NodeOutcome runCommand(const FlowNode& node);
+    NodeOutcome runWriteFile(const FlowNode& node);
+    NodeOutcome runRoute(const FlowNode& node);
+    NodeOutcome runDedupe(const FlowNode& node);
+    NodeOutcome runParseJson(const FlowNode& node);
     NodeOutcome runControl(const FlowNode& node);
+
+    // Sleeps in short slices so stopping the watch loop is noticed at once.
+    // False means the wait was cut short by a stop request.
+    bool interruptibleWait(double seconds);
 
     std::string expand(const std::string& text) const;
     void setVar(const std::string& name, const std::string& value);

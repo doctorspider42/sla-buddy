@@ -12,6 +12,7 @@
 #include <imgui_stdlib.h>
 #include <imnodes.h>
 
+#include "core/schedule.h"
 #include "core/strutil.h"
 #include "model/nodespec.h"
 #include "ui/app.h"
@@ -50,8 +51,29 @@ std::string nodeSubtitle(const Config& cfg, const FlowNode& node) {
         return (name.empty() ? "no mailbox" : name) + " / " + node.param("folder", "INBOX") + " - every " +
                humanDuration(node.paramInt("poll_seconds", 60));
     }
-    if (node.type == "trigger.schedule")
+    if (node.type == "trigger.schedule") {
+        if (node.param("mode", "every N seconds") == "at a time of day") {
+            DayMask days = parseDays(node.param("days", "Mon-Fri"));
+            int at = 0;
+            if (!parseTimeOfDay(node.param("at_time", "08:30"), at)) return "the time is not readable";
+            return days.label() + " at " + formatTimeOfDay(at);
+        }
         return "every " + humanDuration(node.paramInt("interval_seconds", 300));
+    }
+    if (node.type == "trigger.webhook")
+        return "http://127.0.0.1:" + std::to_string(node.paramInt("port", 53690)) +
+               node.param("path", "/sla");
+    if (node.type == "trigger.http") {
+        std::string items = trim(node.param("items_path"));
+        return node.param("method", "GET") + " " + truncate(node.param("url"), 34) +
+               (items.empty() ? "" : " - one run per " + items);
+    }
+    if (node.type == "trigger.file") {
+        std::string dir = trim(node.param("directory"));
+        if (dir.empty()) return "no folder";
+        std::vector<std::string> patterns = parseList(node.param("patterns"));
+        return truncate(dir, 34) + (patterns.empty() ? "" : " / " + join(patterns, ", "));
+    }
     if (node.type == "trigger.sql") {
         std::string name = connectionName(cfg, node.param("connection"));
         return (name.empty() ? "no database" : name) + " - every " +
@@ -74,12 +96,21 @@ std::string nodeSubtitle(const Config& cfg, const FlowNode& node) {
     if (node.type == "filter.field")
         return truncate(node.param("field"), 22) + " " + node.param("operator", "contains") + " " +
                truncate(node.param("value"), 22);
-    if (node.type == "ai.process" || node.type == "ai.choice" || node.type == "ai.agent") {
+    if (node.type == "filter.business_hours")
+        return parseDays(node.param("days", "Mon-Fri")).label() + " " + node.param("from", "09:00") +
+               "-" + node.param("to", "17:00");
+    if (node.type == "ai.process" || node.type == "ai.choice" || node.type == "ai.agent" ||
+        node.type == "ai.extract") {
         std::string name = connectionName(cfg, node.param("connection"));
         std::string base = name.empty() ? "no AI service" : name;
         if (node.type == "ai.process") return base + " -> {{" + node.param("output_var", "ai.result") + "}}";
         if (node.type == "ai.choice")
             return base + " - " + countOf((int)node.choices.size(), "choice");
+        if (node.type == "ai.extract") {
+            std::vector<std::string> fields = parseList(node.param("fields"));
+            return base + " -> {{" + node.param("prefix", "ticket") + ".*}} (" +
+                   countOf((int)fields.size(), "field") + ")";
+        }
         if (node.paramBool("remote_control", false)) return base + " - a session you take over";
         return base + (node.paramBool("use_worktree", true) ? " - in a git worktree" : " - in place");
     }
@@ -93,6 +124,12 @@ std::string nodeSubtitle(const Config& cfg, const FlowNode& node) {
         if (channel.empty()) channel = connectionName(cfg, node.param("connection")) + " default";
         return channel;
     }
+    if (node.type == "action.slack_react") return ":" + node.param("emoji", "eyes") + ": on " +
+                                                  truncate(node.param("timestamp"), 30);
+    if (node.type == "action.slack_update") return "rewrite " + truncate(node.param("timestamp"), 30);
+    if (node.type == "action.file")
+        return (node.param("mode", "append a line") == "overwrite the file" ? "overwrite " : "append to ") +
+               truncate(node.param("path"), 40);
     if (node.type == "action.sql") return truncate(node.param("query"), 52);
     if (node.type == "action.http") return node.param("method", "POST") + " " + truncate(node.param("url"), 40);
     if (node.type == "action.command") return truncate(node.param("command"), 52);
@@ -102,6 +139,20 @@ std::string nodeSubtitle(const Config& cfg, const FlowNode& node) {
         return node.param("name") + " = " + truncate(node.param("value"), 32);
     if (node.type == "control.delay") return humanDuration(node.paramInt("seconds", 30));
     if (node.type == "control.fail") return truncate(node.param("message"), 52);
+    if (node.type == "control.stop") return truncate(node.param("message"), 52);
+    if (node.type == "control.route")
+        return truncate(node.param("field"), 24) + " -> " +
+               countOf((int)node.choices.size(), "branch") + " + else";
+    if (node.type == "control.dedupe") {
+        int hours = node.paramInt("window_hours", 24);
+        return truncate(node.param("key"), 30) +
+               (hours > 0 ? " for " + humanDuration(hours * 3600.0) : " while running");
+    }
+    if (node.type == "control.parse_json") {
+        std::vector<std::string> fields = parseList(node.param("fields"));
+        return "-> {{" + node.param("prefix", "json") + ".*}}" +
+               (fields.empty() ? " (everything)" : " (" + countOf((int)fields.size(), "path") + ")");
+    }
     return {};
 }
 
@@ -120,7 +171,9 @@ std::vector<std::string> nodeWarnings(const Config& cfg, const Flow& flow, const
             warnings.push_back("no " + toLower(param.label) + " selected");
     }
     if (spec->dynamicOutputs && node.choices.size() < 2)
-        warnings.push_back("a decision needs at least two choices");
+        warnings.push_back(node.type == "control.route"
+                               ? "a router with one value is a filter - add another, or use a filter"
+                               : "a decision needs at least two choices");
     if (spec->category != NodeCategory::Trigger) {
         bool hasInput = false;
         for (const auto& link : flow.links)
@@ -139,6 +192,46 @@ std::vector<std::string> nodeWarnings(const Config& cfg, const Flow& flow, const
     }
     if (node.type == "trigger.slack" && !node.paramBool("ignore_bots", true))
         warnings.push_back("bot messages are included, so this workflow can answer its own posts");
+    if (node.type == "trigger.schedule" &&
+        node.param("mode", "every N seconds") == "at a time of day") {
+        int at = 0;
+        if (!parseTimeOfDay(node.param("at_time"), at))
+            warnings.push_back("'" + node.param("at_time") + "' is not a time of day (try 08:30)");
+        if (!parseDays(node.param("days", "Mon-Fri")).any())
+            warnings.push_back("no day is selected, so this never fires");
+    }
+    if (node.type == "trigger.webhook") {
+        if (trim(node.param("secret")).empty())
+            warnings.push_back("no shared secret - anything on this machine can start this workflow");
+        // Two nodes on one port would fight over it, and only one would ever win.
+        for (const auto& other : flow.nodes) {
+            if (other.id == node.id || other.type != "trigger.webhook") continue;
+            if (other.paramInt("port", 53690) == node.paramInt("port", 53690))
+                warnings.push_back("'" + other.title + "' already listens on that port");
+        }
+    }
+    if (node.type == "trigger.http" && trim(node.param("url")).empty())
+        warnings.push_back("no URL to check");
+    if (node.type == "trigger.file" && trim(node.param("directory")).empty())
+        warnings.push_back("no folder to watch");
+    if (node.type == "trigger.sql" && trim(node.param("unique_column")).empty())
+        warnings.push_back("no unique column - every check handles every row again");
+    if (node.type == "ai.extract" && parseList(node.param("fields")).empty())
+        warnings.push_back("no fields to extract");
+    if (node.type == "action.file" && trim(node.param("path")).empty())
+        warnings.push_back("no file to write to");
+    if ((node.type == "action.slack_react" || node.type == "action.slack_update") &&
+        trim(node.param("timestamp")).empty())
+        warnings.push_back("no message id - this node needs the message it should act on");
+    // Waiting happens on one of the engine's worker threads, so a long wait is a
+    // decision about the whole app, not only about this branch.
+    if (node.type == "control.delay" && node.paramInt("seconds", 30) > 600)
+        warnings.push_back("a wait this long keeps one of the six workers busy the whole time");
+    if (node.type == "filter.business_hours") {
+        int from = 0, to = 0;
+        if (!parseTimeOfDay(node.param("from"), from) || !parseTimeOfDay(node.param("to"), to))
+            warnings.push_back("the working hours are not two times of day (try 09:00 and 17:00)");
+    }
     return warnings;
 }
 
@@ -269,7 +362,8 @@ bool isKnownVariable(const std::string& name, const std::set<std::string>& known
     // Namespaces the engine fills in at run time, with names that cannot be read
     // off the graph: a SQL trigger yields one variable per column, an action
     // writes its own result. Warning about these would fire on correct flows.
-    for (const char* prefix : {"row.", "sql.", "http.", "command.", "error.", "ai."})
+    for (const char* prefix : {"row.", "sql.", "http.", "command.", "error.", "ai.", "webhook.",
+                               "item.", "file.", "json.", "dedupe.", "route."})
         if (name.rfind(prefix, 0) == 0) return true;
     return false;
 }
@@ -734,21 +828,33 @@ void drawInspector(App& app, Flow& flow) {
 
     sectionHeader("Settings");
     const ParamSpec* firstTextField = nullptr;
-    for (const auto& param : spec->params) {
-        if (param.type == ParamType::ChoiceList) continue;
-        if (paramHidden(*node, param)) continue;
-        if (drawParamEditor(app, param, node->params, std::to_string(node->id) + "_"))
-            app.markDirty();
-        if (!isTextField(param.type)) continue;
-        // Without a caret to go by, a chip lands in the first field that is
-        // meant to carry {{variables}} - dropping one into, say, a folder name
-        // just because it happens to be the first text box would be a surprise.
-        if (!firstTextField &&
-            (param.type == ParamType::Template || param.type == ParamType::Multiline))
-            firstTextField = &param;
-        rememberCaret(node->id, param);
-    }
+    bool hasAdvanced = false;
+    // Everything needed to get the node running is drawn straight away; retries,
+    // blind copies and TLS switches wait behind one fold, the way the connection
+    // editor already does it.
+    auto drawParams = [&](bool advanced) {
+        for (const auto& param : spec->params) {
+            if (param.type == ParamType::ChoiceList) continue;
+            if (paramHidden(*node, param)) continue;
+            if (param.advanced != advanced) {
+                hasAdvanced = hasAdvanced || param.advanced;
+                continue;
+            }
+            if (drawParamEditor(app, param, node->params, std::to_string(node->id) + "_"))
+                app.markDirty();
+            if (!isTextField(param.type)) continue;
+            // Without a caret to go by, a chip lands in the first field that is
+            // meant to carry {{variables}} - dropping one into, say, a folder name
+            // just because it happens to be the first text box would be a surprise.
+            if (!firstTextField &&
+                (param.type == ParamType::Template || param.type == ParamType::Multiline))
+                firstTextField = &param;
+            rememberCaret(node->id, param);
+        }
+    };
+    drawParams(false);
     if (spec->dynamicOutputs) drawChoiceEditor(app, *node);
+    if (hasAdvanced && ImGui::CollapsingHeader("More settings")) drawParams(true);
 
     // ---- variables ------------------------------------------------------
     sectionHeader("Variables");
